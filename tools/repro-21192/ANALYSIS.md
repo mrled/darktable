@@ -22,7 +22,59 @@ The corrupted bytes are not clean single-bit flips (`h`→`(` clears one bit, bu
 `d`→`b` changes two), which argues against ECC/hardware bit-rot and points at a
 software memory-safety problem.
 
-## Hypothesis
+## UPDATE — primary mechanism is PROPAGATION (proven), not the race
+
+A later finding reframes this analysis. The reporter discovered the same
+corrupt namespace URIs in JPEGs downloaded **before darktable ever opened
+them**, i.e. the corruption pre-existed in foreign files.
+
+This is reproduced deterministically by [`poison.cpp`](./poison.cpp):
+
+1. Exiv2's XMP namespace registry is **process-global**.
+2. `XmpParser::decode()` treats the namespace **prefix** as authoritative: when
+   it parses a packet declaring e.g. `xmlns:xmp="(ttp://ns.adobe.com/xap/1.0/"`,
+   it **overwrites** the global URI for prefix `xmp` with the corrupt string —
+   returning success (`rc=0`) and emitting **no warning**.
+3. Every subsequent `XmpParser::encode()` in the process then serialises the
+   poisoned URI. A brand-new, unrelated record is written out with the corrupt
+   `xmlns:xmp`/`xmlns:xmpMM`.
+
+So reading **one** poisoned file contaminates the whole long-lived darktable
+process, and **darktable then stamps the corruption into every sidecar it
+writes for the rest of the session** (until restart). On the read side this is
+`dt_exif_xmp_read` / `readMetadata`; on the write side `dt_exif_xmp_write`
+(`exif.cc:6082`). This is single-threaded and 100% reproducible — **no data
+race required.**
+
+This explains the report more completely than the race:
+
+- "Editing flips a correct sidecar to incorrect" — a poisoned file was read
+  earlier in the session (import/thumbnailing the photographer's JPEGs), so
+  writing any photo's sidecar now emits the bad namespace.
+- Identical corruption across many files — all copies of one poisoned global
+  entry.
+- Intermittent across the library — depends on session ordering (was a poisoned
+  file read before a given file was written?).
+- Import alone doesn't trigger it, editing does — reading poisons, writing
+  spreads.
+- The downloaded JPEGs already had it — the photographer's pipeline (very likely
+  another Exiv2/XMP-toolkit tool) was poisoned the same way.
+
+There are therefore two distinct phenomena:
+
+- **Propagation (the epidemic): PROVEN, deterministic** — the dominant cause and
+  the reason darktable "infects" other files. Not darktable-specific code, but
+  darktable's long-lived process makes it an effective spreader.
+- **Origin (patient zero): still open** — some random event first introduced a
+  corrupt namespace byte upstream. The data race below is a plausible
+  patient-zero mechanism but is **not required** to explain the reporter's case,
+  whose patient zero arrived in the downloaded JPEGs.
+
+The remainder of this document describes the data-race investigation, which
+remains a real, separate defect (and a candidate origin), now demoted from
+"primary cause" to "possible patient zero".
+
+## Hypothesis (data race — secondary / possible origin)
 
 A **data race on Exiv2's process-global XMP namespace registry**.
 
@@ -110,8 +162,13 @@ fingerprint of a race on that exact global.
 
 ### Calibrated confidence
 
-- That this is a real, fixable bug worth addressing: ~certain.
-- That it is *the* cause of #21192: ~70-75%.
+- That the **propagation/poisoning** mechanism is real and is how darktable
+  spreads the corruption: ~certain (proven by `poison.cpp`).
+- That **propagation** is the dominant cause of #21192 as reported: high (~90%).
+- That the **data race** is involved in the reporter's specific case: low —
+  their patient zero came from foreign files; the race is at most the upstream
+  origin.
+- That the data race is nonetheless a real, fixable defect: ~certain.
 
 ## Alternatives considered
 
@@ -152,11 +209,33 @@ In rough order of strength:
 
 ## Suggested fixes
 
-1. **Pass a lock callback to `Exiv2::XmpParser::initialize()`** (`exif.cc:6229`).
-   This is Exiv2's intended mechanism and makes the registry self-synchronising
-   regardless of darktable's own locking. Smaller and more robust.
-2. **Hold `exiv2_threadsafe` for the whole of `dt_exif_xmp_read`** (move the
+### For propagation (primary)
+
+The core problem: reading foreign XMP can silently overwrite the global URIs of
+well-known prefixes, and darktable then writes those out. Candidate defenses
+(darktable-side, since the upstream behaviour is Exiv2/XMP-toolkit's):
+
+1. **Re-assert canonical URIs for the standard prefixes darktable emits**
+   (`xmp`, `xmpMM`, `dc`, `exif`, ...) immediately before each `encode()` in the
+   write paths (`dt_exif_xmp_write`, `dt_exif_xmp_read_string`), via
+   `XmpProperties::registerNs(canonical_uri, prefix)`. Prevents a poisoned
+   registry from leaking into written files.
+2. **Validate/scrub namespace URIs after decoding foreign data**, and refuse to
+   adopt a malformed URI for a known prefix (reject obviously broken schemes
+   such as a URI not starting with a valid scheme, or a known-prefix URI that
+   differs from the canonical one).
+3. **Report upstream to Exiv2**: silently overwriting a registered standard
+   namespace's URI from file content (no validation, no warning) is the root
+   enabler; an option to keep registered namespaces immutable, or to warn,
+   would help.
+
+### For the data race (secondary, still worth fixing)
+
+4. **Pass a lock callback to `Exiv2::XmpParser::initialize()`** (`exif.cc:6229`).
+   Exiv2's intended mechanism; makes the registry self-synchronising regardless
+   of darktable's own locking.
+5. **Hold `exiv2_threadsafe` for the whole of `dt_exif_xmp_read`** (move the
    `Lock` to the top of the `try` at `exif.cc:4048`), matching the write paths.
 
-Doing both is reasonable: (1) closes the API-level hole; (2) keeps darktable's
-own access consistent.
+Note that fix (1) also incidentally protects against a race-poisoned registry,
+making it attractive as a single defensive change.

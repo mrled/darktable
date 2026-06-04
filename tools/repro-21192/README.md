@@ -10,10 +10,24 @@ xmlns:xmpMM="http://ns.adobe.com/xap/1.0/mm/"   ->   "(ttp://ns.adobe.com/xap/1.
 xmlns:xmp="http://ns.adobe.com/xap/1.0/"        ->   "http://ns.abobe.com/xap/1.0/"
 ```
 
+## Two reproducers
+
+- [`poison.cpp`](./poison.cpp) — the **primary, proven** mechanism: reading one
+  file with a corrupt namespace URI poisons Exiv2's process-global registry, and
+  darktable then writes the corruption into other, unrelated sidecars.
+  Deterministic, single-threaded, no race required. **Start here.**
+- [`repro.cpp`](./repro.cpp) — a data race on the same global registry (a
+  separate, real defect; a candidate "patient zero" for how the first corrupt
+  byte ever appears). Detected deterministically under Helgrind.
+
+See [`ANALYSIS.md`](./ANALYSIS.md) for the full writeup and how the propagation
+finding reframed the original race hypothesis.
+
 ## Root cause (summary)
 
-This is a **data race on Exiv2's process-global XMP namespace registry**, not a
-logic bug in any single function.
+The corruption spreads via a **process-global poisoning** of Exiv2's XMP
+namespace registry; a **data race** on that same registry is a separate defect
+and a possible origin of the first corrupt byte.
 
 - All Exiv2 access in `src/common/exif.cc` is meant to be serialised by one
   mutex, `darktable.exiv2_threadsafe` (the RAII `Lock` class).
