@@ -402,6 +402,56 @@ public:
   image->writeMetadata();                                     \
 }
 
+// --- issue #21192: repair Exiv2's process-global XMP namespace registry ------
+//
+// Exiv2's XMP namespace registry is process-global. Reading a file whose XMP
+// declares a malformed URI for a well-known prefix (e.g.
+// xmlns:xmp="(ttp://ns.adobe.com/xap/1.0/") silently overwrites the canonical
+// URI for that prefix in the registry -- decode() returns success and emits no
+// warning. Every subsequent XmpParser::encode() in the process then serialises
+// the corrupt URI, so a single bad file read during a session contaminates
+// every sidecar darktable writes afterwards (the registry does not self-heal
+// when a good file is read later; only a restart resets it).
+// See https://github.com/darktable-org/darktable/issues/21192
+//
+// We snapshot the known-good registry once at startup (before any third-party
+// XMP has been read) and re-assert it just before serialising, so darktable
+// always writes canonical namespace URIs regardless of what it has read.
+//
+// NOTE: this repairs the namespaces darktable itself emits. Properties merely
+// passed through from an already-corrupt source file remain bound to whatever
+// URI they were decoded under; fully sanitising those is an Exiv2-level concern.
+static Exiv2::Dictionary _xmp_known_namespaces;
+
+// Capture the canonical prefix -> URI map. Call once, at startup, AFTER any
+// darktable-specific namespaces have been registered and BEFORE any image or
+// sidecar XMP is read.
+static void _xmp_snapshot_known_namespaces()
+{
+  Exiv2::XmpProperties::registeredNamespaces(_xmp_known_namespaces);
+}
+
+// Re-assert the canonical prefix -> URI map, undoing any poisoning that reading
+// a corrupt file may have caused. Must be called with the exiv2 Lock held.
+static void _xmp_repair_known_namespaces()
+{
+  for(const auto &kv : _xmp_known_namespaces)
+  {
+    bool needs_repair = true;
+    try
+    {
+      needs_repair = (Exiv2::XmpProperties::ns(kv.first) != kv.second);
+    }
+    catch(const Exiv2::AnyError &)
+    {
+      // ns() throws if the prefix is no longer registered at all.
+      needs_repair = true;
+    }
+    if(needs_repair)
+      Exiv2::XmpProperties::registerNs(kv.second, kv.first);
+  }
+}
+
 static void _exif_import_tags(dt_image_t *img, Exiv2::XmpData::iterator &pos);
 
 static void _read_xmp_timestamps(Exiv2::XmpData &xmpData,
@@ -5419,6 +5469,10 @@ char *dt_exif_xmp_read_string(const dt_imgid_t imgid)
 
     _remove_known_keys(xmpData); // is this needed?
 
+    // Decoding the source/sidecar XMP above may have poisoned the global
+    // namespace registry; repair it before we build and serialise. See #21192.
+    _xmp_repair_known_namespaces();
+
     // Last but not least, attach what we have in DB to the XMP. In theory that should be
     // the same as what we just copied over from the sidecar file, but you never know ...
     _exif_xmp_read_data(xmpData, imgid, "dt_exif_xmp_read_string");
@@ -6075,6 +6129,10 @@ gboolean dt_exif_xmp_write(const dt_imgid_t imgid,
       _remove_known_keys(xmpData);
     }
 
+    // Decoding the existing sidecar above may have poisoned the global
+    // namespace registry; repair it before we build and serialise. See #21192.
+    _xmp_repair_known_namespaces();
+
     // Initialize xmp data:
     _exif_xmp_read_data(xmpData, imgid, "dt_exif_xmp_write");
 
@@ -6250,6 +6308,10 @@ void dt_exif_init()
     // If exifEX is not known register it.
     Exiv2::XmpProperties::registerNs("http://cipa.jp/exif/1.0/", "exifEX");
   }
+
+  // Snapshot the now-canonical namespace registry so we can repair it before
+  // writing if reading a corrupt file poisons it later. See issue #21192.
+  _xmp_snapshot_known_namespaces();
 }
 
 void dt_exif_cleanup()
