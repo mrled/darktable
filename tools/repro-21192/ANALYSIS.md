@@ -70,6 +70,46 @@ There are therefore two distinct phenomena:
   patient-zero mechanism but is **not required** to explain the reporter's case,
   whose patient zero arrived in the downloaded JPEGs.
 
+### Registry recovery: it does NOT self-heal ([`heal.cpp`](./heal.cpp))
+
+Once poisoned, reading a *correct* file afterwards does **not** restore the
+registry: the canonical URI is already a "known" namespace, so `decode()`
+doesn't re-register it, and the poisoned runtime override persists. Only
+restarting the process resets it to the built-in defaults. (The asymmetry — a
+bad URI overwrites the default, but a good URI doesn't overwrite the bad one —
+is itself a sign of fragile registry handling.)
+
+An explicit `registerNs(canonical, prefix)` *does* heal it, which is the basis
+of the darktable-side fix below.
+
+Operational consequence: re-importing good copies will not undo a poisoned
+session; you must fix/quarantine the bad source files and restart darktable.
+
+### Implemented fix (this branch)
+
+`src/common/exif.cc`:
+
+- `_xmp_snapshot_known_namespaces()` captures the canonical prefix→URI map
+  (via `Exiv2::XmpProperties::registeredNamespaces`, 68 entries) once at the end
+  of `dt_exif_init()`, before any third-party XMP has been read.
+- `_xmp_repair_known_namespaces()` re-asserts that snapshot (guarded so it only
+  re-registers a prefix whose URI actually drifted, avoiding log noise on the
+  clean path).
+- It is called, under the exiv2 lock, immediately before darktable builds and
+  serialises its XMP in the two sidecar-writing paths: `dt_exif_xmp_write` and
+  `dt_exif_xmp_read_string`.
+
+Validated standalone against Exiv2 0.27.6: after reading poisoned packets, every
+subsequent write is clean; the clean path produces no warnings.
+
+Scope / limitations:
+- Repairs the namespaces darktable itself emits. Properties merely *passed
+  through* from an already-corrupt source file remain bound to whatever URI they
+  were decoded under (an Exiv2-level concern).
+- The export-embedding path (`dt_exif_xmp_attach_export`) is not yet covered;
+  its surrounding exiv2 locking is also incomplete and wants a separate look.
+- Does not address the data race below; the two fixes are complementary.
+
 The remainder of this document describes the data-race investigation, which
 remains a real, separate defect (and a candidate origin), now demoted from
 "primary cause" to "possible patient zero".

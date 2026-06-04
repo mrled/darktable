@@ -10,12 +10,15 @@ xmlns:xmpMM="http://ns.adobe.com/xap/1.0/mm/"   ->   "(ttp://ns.adobe.com/xap/1.
 xmlns:xmp="http://ns.adobe.com/xap/1.0/"        ->   "http://ns.abobe.com/xap/1.0/"
 ```
 
-## Two reproducers
+## Reproducers
 
 - [`poison.cpp`](./poison.cpp) — the **primary, proven** mechanism: reading one
   file with a corrupt namespace URI poisons Exiv2's process-global registry, and
   darktable then writes the corruption into other, unrelated sidecars.
   Deterministic, single-threaded, no race required. **Start here.**
+- [`heal.cpp`](./heal.cpp) — recovery behaviour: a poisoned registry does **not**
+  self-heal when a good file is read (only a restart resets it), but an explicit
+  `registerNs(canonical, prefix)` does — the basis of the fix.
 - [`repro.cpp`](./repro.cpp) — a data race on the same global registry (a
   separate, real defect; a candidate "patient zero" for how the first corrupt
   byte ever appears). Detected deterministically under Helgrind.
